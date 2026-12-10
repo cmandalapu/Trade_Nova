@@ -109,8 +109,13 @@ def load_nse_bhavcopy(today, holidays):
     final_df = pd.concat(dfs, ignore_index=True)
     final_df["symbol"] = final_df["symbol"].astype(str).str.strip().str.upper()
     final_df["date1"] = pd.to_datetime(final_df["date1"].astype(str).str.strip(), format=BHAVCOPY_DATE_FORMAT)
-    final_df["close_price"] = pd.to_numeric(final_df["close_price"], errors="coerce")
-    final_df = final_df.dropna(subset=["close_price"])
+    numeric_cols = ["prev_close", "close_price", "ttl_trd_qnty", "turnover_lacs"]
+    for col in numeric_cols:
+        final_df[col] = pd.to_numeric(final_df[col].astype(str).str.strip(), errors="coerce")
+    final_df = final_df.dropna(subset=numeric_cols)
+    final_df = final_df[final_df["prev_close"] > 0].copy()
+    # Close-to-close move: how much the day closed above/below the previous day's close
+    final_df["pct_move"] = (final_df["close_price"] - final_df["prev_close"]) / final_df["prev_close"] * 100
     return final_df.sort_values(by="date1").reset_index(drop=True)
 
 
@@ -152,7 +157,7 @@ def filter_stocks_based_on_price(nse_equity_stocks, nse_stocks_close_price):
 
     final_df = pd.merge(
         df_nse_stocks, df_prices, how="inner", left_on="name", right_on="symbol"
-    )[["date1", "name", "token", "close_price"]]
+    )[["date1", "name", "token", "close_price", "pct_move", "ttl_trd_qnty", "turnover_lacs"]]
     logger.info(
         "%d stocks with latest close between %s and %s",
         final_df["name"].nunique(), lower_limit, upper_limit,
@@ -160,31 +165,55 @@ def filter_stocks_based_on_price(nse_equity_stocks, nse_stocks_close_price):
     return final_df
 
 
-def filter_low_volatility_stocks(lst_stocks_with_price_range):
+def filter_movement_and_liquidity(lst_stocks_with_price_range):
     """
-    Keep stocks that have a full set of trading days and never moved more than
-    max_daily_pct_move (close-to-close) in that window. Returns the latest row per stock.
+    Apply conditions (b), (c) and (e) to the price-filtered stocks. A "move" is the
+    close-to-close change against the previous day's close. Returns one row per
+    selected stock (its last trading day) with the figures the filters used.
+
+    (b) last day moved >= min_move_pct but < max_move_pct, up or down
+    (c) at least min_hit_rate of the window's days moved >= min_move_pct, up or down
+    (e) rejected if every one of the last streak_days days moved >= min_move_pct
     """
-    max_move = params["max_daily_pct_move"]
+    min_move = params["min_move_pct"]
+    max_move = params["max_move_pct"]
+    min_hit_rate = params["min_hit_rate"]
+    streak_days = params["streak_days"]
     required_days = lst_stocks_with_price_range["date1"].nunique()
 
     df = lst_stocks_with_price_range.sort_values(["name", "date1"]).copy()
-    df["pct_change"] = df.groupby("name")["close_price"].pct_change() * 100
+    df["abs_move"] = df["pct_move"].abs()
+    df["moved"] = df["abs_move"] >= min_move
 
-    stats = df.groupby("name").agg(
-        days=("date1", "nunique"),
-        max_abs_move=("pct_change", lambda s: s.abs().max()),
+    grouped = df.groupby("name")
+    stocks = grouped.tail(1).set_index("name")
+    stocks["days"] = grouped["date1"].nunique()
+    stocks["hit_rate"] = grouped["moved"].mean()
+    stocks["turnover_cr"] = stocks["turnover_lacs"] / 100
+    stocks["moved_every_recent_day"] = (
+        df.groupby("name").tail(streak_days).groupby("name")["moved"].all()
     )
-    selected = stats[(stats["days"] == required_days) & (stats["max_abs_move"] <= max_move)].index
 
-    final_df = (
-        df[df["name"].isin(selected)]
-        .groupby("name")
-        .tail(1)
-        .reset_index(drop=True)
-    )
-    logger.info("%d stocks with no daily move above %s%%", len(final_df), max_move)
-    return final_df
+    conditions = [
+        (f"full {required_days} days of data",
+         stocks["days"] == required_days),
+        (f"(b) last day moved {min_move}% to under {max_move}%",
+         (stocks["abs_move"] >= min_move) & (stocks["abs_move"] < max_move)),
+        (f"(c) moved {min_move}%+ on at least {min_hit_rate:.0%} of days",
+         stocks["hit_rate"] >= min_hit_rate),
+        (f"(e) not {min_move}%+ on all of the last {streak_days} days",
+         ~stocks["moved_every_recent_day"]),
+    ]
+    keep = pd.Series(True, index=stocks.index)
+    for label, condition in conditions:
+        keep &= condition
+        logger.info("%d stocks left after %s", keep.sum(), label)
+
+    final_df = stocks[keep].reset_index()[
+        ["date1", "name", "token", "close_price", "pct_move", "hit_rate",
+         "ttl_trd_qnty", "turnover_cr"]
+    ]
+    return final_df.round({"pct_move": 2, "hit_rate": 2, "turnover_cr": 2})
 
 
 def save_to_s3(df):
@@ -216,7 +245,7 @@ def main():
     nse_equity_stocks = filter_nse_stocks(master_data)
     nse_stocks_close_price = load_nse_bhavcopy(today, holidays)
     lst_stocks_with_price_range = filter_stocks_based_on_price(nse_equity_stocks, nse_stocks_close_price)
-    final_df = filter_low_volatility_stocks(lst_stocks_with_price_range)
+    final_df = filter_movement_and_liquidity(lst_stocks_with_price_range)
     save_to_s3(final_df)
 
 

@@ -26,10 +26,13 @@ api_urls:
   master_json : "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json" # used to get all the stocks list
   
 atr_strategy_params:
-  atr_pct_check_days: 5      # number of past trading days of bhavcopy to check
-  stock_min_price: 100       # placeholder: minimum latest close price
-  stock_max_price: 2000      # placeholder: maximum latest close price
-  max_daily_pct_move: 1.5    # reject stocks with any close-to-close move above this %
+  atr_pct_check_days: 10     # number of past trading days of bhavcopy to check
+  stock_min_price: 2000      # (a) minimum latest close price
+  stock_max_price: 4000      # (a) maximum latest close price
+  min_move_pct: 2            # a day "moved" if its close-to-close change is >= +2% or <= -2%
+  max_move_pct: 5            # (b) last day's move must be below this %, up or down
+  min_hit_rate: 0.6          # (c) share of the window's days that must have moved >= min_move_pct
+  streak_days: 3             # (e) reject if every one of the last N days moved >= min_move_pct
 
 output:
   s3_bucket: "trade-nova-dev"
