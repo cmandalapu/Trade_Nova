@@ -6,3 +6,7 @@ smartapi-python
 logzero
 websocket-client
 nsepython
+boto3
+pyotp
+psycopg2-binary
+cryptography
