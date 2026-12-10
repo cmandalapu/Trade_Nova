@@ -34,7 +34,7 @@ def logout():
     logger.info("Resolving client public IP and MAC address")
     headers["X-ClientPublicIP"] = get_public_ip()
     headers["X-MACAddress"] = get_mac_address()
-    logger.info("Client public IP: %s", headers["X-ClientPublicIP"])
+    logger.info("Resolved client public IP and MAc address")
     logger.info("Loading today's active session from database")
     jwt_token = load_login_response()["data"]["jwtToken"]
     logger.info("Active session found")

@@ -10,7 +10,7 @@ import boto3
 from utils.common_utils.config_loader import load_config
 
 
-DEFAULT_LOG_DIR = os.path.expanduser("~/chandra/Logs")
+DEFAULT_LOG_DIR = os.path.expanduser("~/chandra/Stage_Folder")
 
 
 def create_log_file(log_file_name, base_dir=DEFAULT_LOG_DIR):
@@ -27,8 +27,10 @@ def upload_logs_to_s3(log_file, config):
     """
     Upload the run's log file (and any rotated backups: .log.1, .log.2, ...) to
     s3://<bucket>/<prefix>/<YYYY-MM-DD>/<file>.
-    Never raises: a failed upload must not fail the trading script. The local
-    copy is always kept, so it can be re-uploaded by hand if needed.
+    Each file that uploads successfully is then deleted locally, and the date
+    folder is removed if it ends up empty. A file that fails to upload is kept,
+    so it can be re-uploaded by hand.
+    Never raises: a failed upload must not fail the trading script.
     """
     logger = logging.getLogger(__name__)
     log_cfg = config.get("logging", {})
@@ -37,25 +39,49 @@ def upload_logs_to_s3(log_file, config):
         logger.warning("logging.s3_bucket is not set in config.yml; log kept locally at %s", log_file)
         return
 
-    # Make sure everything written so far is on disk before uploading
-    for handler in logging.getLogger().handlers:
+    # Close this run's file handler so the file is complete on disk and nothing
+    # more is written to it; messages from here on go to the console only.
+    root = logging.getLogger()
+    log_path = os.path.abspath(log_file)
+    for handler in list(root.handlers):
         handler.flush()
+        if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == log_path:
+            root.removeHandler(handler)
+            handler.close()
 
     prefix = log_cfg.get("s3_prefix", "trade-logs").strip("/")
-    log_date = os.path.basename(os.path.dirname(log_file))  # Logs/<YYYY-MM-DD>/<file>
+    log_dir = os.path.dirname(log_file)
+    log_date = os.path.basename(log_dir)  # Stage_Folder/<YYYY-MM-DD>/<file>
 
     try:
         s3 = boto3.client("s3", region_name=config["aws"]["region"])
-        for path in sorted(glob.glob(glob.escape(log_file) + "*")):
-            key = f"{prefix}/{log_date}/{os.path.basename(path)}"
+    except Exception as e:  # never let an upload failure escape at exit
+        logger.error("Failed to create S3 client; log kept locally at %s: %s", log_file, e)
+        return
+
+    for path in sorted(glob.glob(glob.escape(log_file) + "*")):
+        key = f"{prefix}/{log_date}/{os.path.basename(path)}"
+        try:
             # put_object uploads in the calling thread. upload_file uses a thread
             # pool, which Python refuses to start during interpreter shutdown
             # (this function runs from atexit).
             with open(path, "rb") as f:
                 s3.put_object(Bucket=bucket, Key=key, Body=f)
-            logger.info("Uploaded log to s3://%s/%s", bucket, key)
-    except Exception as e:  # never let an upload failure escape at exit
-        logger.error("Failed to upload log %s to S3 bucket %s: %s", log_file, bucket, e)
+        except Exception as e:
+            logger.error("Failed to upload log %s to S3 bucket %s; kept locally: %s", path, bucket, e)
+            continue
+        logger.info("Uploaded log to s3://%s/%s", bucket, key)
+        try:
+            os.remove(path)
+        except OSError as e:
+            logger.warning("Uploaded but could not delete local log %s: %s", path, e)
+
+    # Remove the date folder if this was the last log in it; another script may
+    # still be writing there, in which case rmdir fails and the folder stays.
+    try:
+        os.rmdir(log_dir)
+    except OSError:
+        pass
 
 
 def setup_logging(log_file_name):

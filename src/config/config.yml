@@ -25,6 +25,17 @@ api_urls:
   logout_url : "/rest/secure/angelbroking/user/v1/logout" #endpoint to get logout
   master_json : "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json" # used to get all the stocks list
   
+atr_strategy_params:
+  atr_pct_check_days: 5      # number of past trading days of bhavcopy to check
+  stock_min_price: 100       # placeholder: minimum latest close price
+  stock_max_price: 2000      # placeholder: maximum latest close price
+  max_daily_pct_move: 1.5    # reject stocks with any close-to-close move above this %
+
+output:
+  s3_bucket: "trade-nova-dev"
+  intraday_stocks_prefix: "equity-intra-day-stocks"          # s3://<bucket>/<prefix>/<YYYY-MM-DD>/<file>
+  intraday_stocks_file_name: "equity_intra_day_stocks_list.csv" # same name daily, so a re-run replaces it
+
 api_methods:
   POST : "POST"
   GET : "GET"
@@ -39,7 +50,7 @@ app:
 
 logging:
   level: "INFO"
-  log_dir: "/home/ubuntu/chandra/Logs"
+  log_dir: "/home/ubuntu/chandra/Stage_Folder"
   s3_bucket: "trade-nova-dev"                  
   s3_prefix: "trade-logs"   
 

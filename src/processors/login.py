@@ -37,7 +37,7 @@ def login():
     logger.info("Resolving client public IP and MAC address")
     headers["X-ClientPublicIP"] = get_public_ip()
     headers["X-MACAddress"] = get_mac_address()
-    logger.info("Client public IP: %s", headers["X-ClientPublicIP"])
+    logger.info("Resolved clinet public IP and MAC address")
     # Generate TOTP right before sending so it can't expire during the IP lookup
     payload["totp"] = pyotp.TOTP(get_secret(config["angelone"]["totp_base_tocken"], config)).now()
     logger.info("TOTP generated")
