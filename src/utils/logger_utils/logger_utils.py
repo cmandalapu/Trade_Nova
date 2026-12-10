@@ -1,32 +1,81 @@
+import atexit
+import glob
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from datetime import datetime
 
+import boto3
 
-def create_log_file(log_file_name):
+from utils.common_utils.config_loader import load_config
+
+
+DEFAULT_LOG_DIR = os.path.expanduser("~/chandra/Logs")
+
+
+def create_log_file(log_file_name, base_dir=DEFAULT_LOG_DIR):
+    """Return the path of a new log file under <base_dir>/<YYYY-MM-DD>/ (kept outside the repo)."""
     current_date = datetime.now().strftime('%Y-%m-%d')
-    LOG_DIR = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..","..","..",'Logs',current_date)
-    )
+    LOG_DIR = os.path.join(os.path.abspath(os.path.expanduser(base_dir)), current_date)
     os.makedirs(LOG_DIR, exist_ok=True)
-   
+
     LOG_FILE = os.path.join(LOG_DIR, log_file_name+"_"+str(datetime.now().strftime('%Y-%m-%d %H_%M_%S'))+".log")
     return LOG_FILE
 
 
+def upload_logs_to_s3(log_file, config):
+    """
+    Upload the run's log file (and any rotated backups: .log.1, .log.2, ...) to
+    s3://<bucket>/<prefix>/<YYYY-MM-DD>/<file>.
+    Never raises: a failed upload must not fail the trading script. The local
+    copy is always kept, so it can be re-uploaded by hand if needed.
+    """
+    logger = logging.getLogger(__name__)
+    log_cfg = config.get("logging", {})
+    bucket = log_cfg.get("s3_bucket")
+    if not bucket:
+        logger.warning("logging.s3_bucket is not set in config.yml; log kept locally at %s", log_file)
+        return
+
+    # Make sure everything written so far is on disk before uploading
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    prefix = log_cfg.get("s3_prefix", "trade-logs").strip("/")
+    log_date = os.path.basename(os.path.dirname(log_file))  # Logs/<YYYY-MM-DD>/<file>
+
+    try:
+        s3 = boto3.client("s3", region_name=config["aws"]["region"])
+        for path in sorted(glob.glob(glob.escape(log_file) + "*")):
+            key = f"{prefix}/{log_date}/{os.path.basename(path)}"
+            # put_object uploads in the calling thread. upload_file uses a thread
+            # pool, which Python refuses to start during interpreter shutdown
+            # (this function runs from atexit).
+            with open(path, "rb") as f:
+                s3.put_object(Bucket=bucket, Key=key, Body=f)
+            logger.info("Uploaded log to s3://%s/%s", bucket, key)
+    except Exception as e:  # never let an upload failure escape at exit
+        logger.error("Failed to upload log %s to S3 bucket %s: %s", log_file, bucket, e)
+
 
 def setup_logging(log_file_name):
-    level=logging.INFO
+    """
+    Configure root logging (console + rotating local file) for one script run
+    and register an at-exit upload of the log file to S3.
+    Returns a logger for the caller.
+    """
+    config = load_config()
+    level_name = str(config.get("logging", {}).get("level", "INFO")).upper()
+    level = getattr(logging, level_name, logging.INFO)
     logger = logging.getLogger()
     logger.setLevel(level)
 
     # Prevent duplicate logs
     if logger.handlers:
-        return
+        return logging.getLogger(log_file_name)
 
     LOG_FORMAT = (
-    "%(asctime)s | "
+    "%(asctime)s | %(levelname)s | "
     " %(filename)s:%(lineno)d | %(message)s"
     )
     formatter = logging.Formatter(LOG_FORMAT)
@@ -36,10 +85,17 @@ def setup_logging(log_file_name):
     console_handler.setFormatter(formatter)
 
     # File handler (rotating)
+    log_dir = config.get("logging", {}).get("log_dir") or DEFAULT_LOG_DIR
+    log_file = create_log_file(log_file_name, log_dir)
     file_handler = RotatingFileHandler(
-        create_log_file(log_file_name), maxBytes=5_000_000, backupCount=5
+        log_file, maxBytes=5_000_000, backupCount=5
     )
     file_handler.setFormatter(formatter)
 
     logger.addHandler(console_handler)
     logger.addHandler(file_handler)
+
+    # Ship the log to S3 when the script exits (normally or via an uncaught exception)
+    atexit.register(upload_logs_to_s3, log_file, config)
+
+    return logging.getLogger(log_file_name)

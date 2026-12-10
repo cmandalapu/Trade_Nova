@@ -37,8 +37,14 @@ app:
   state: "LIVE"
   environment: "DEV"
 
+logging:
+  level: "INFO"
+  log_dir: "/home/ubuntu/chandra/Logs"
+  s3_bucket: "trade-nova-dev"                  
+  s3_prefix: "trade-logs"   
+
 
 
 aws:
-  region: "ap-south-2"            # region where your secret lives
-  secret_name: "trade-nova-dev-credentials" # name/ARN of the Secrets Manager secret
+  region: "ap-south-2"            
+  secret_name: "trade-nova-dev-credentials" 
