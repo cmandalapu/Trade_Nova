@@ -20,6 +20,16 @@ config = load_config()
 IST = ZoneInfo("Asia/Kolkata")
 SESSIONS_TABLE = "api_sessions"
 MARKET_HOLIDAYS_TABLE = "market_holidays"
+EQUITY_INTRADAY_TABLE = "equity_intraday"
+
+# Keys of each trade dict passed to store_equity_intraday_trades, in the
+# order of UPSERT_EQUITY_INTRADAY_TRADE's parameters (client_code is added here)
+EQUITY_INTRADAY_FIELDS = (
+    "symbol", "token", "side", "quantity", "turnover_cr", "body_ratio",
+    "entry_order_id", "entry_price", "entry_time", "target_price",
+    "stoploss_trigger", "target_order_id", "sl_order_id", "exit_price",
+    "exit_time", "exit_reason", "gross_pnl",
+)
 HOLIDAY_REFRESH_INTERVAL = timedelta(days=1)
 
 _logger = logging.getLogger(__name__)  # underscore: not exported by "import *"
@@ -97,6 +107,26 @@ def deactivate_session():
 
     with get_connection(config) as conn, conn.cursor() as cur:
         cur.execute(query, (_client_code(), datetime.now(IST).date()))
+
+
+def store_equity_intraday_trades(trades):
+    """
+    Save the day's equity intraday trades into <schema>.equity_intraday.
+    `trades` is a list of dicts with the keys in EQUITY_INTRADAY_FIELDS.
+    Re-saving a trade (same day and entry order id) updates its row.
+    """
+    if not trades:
+        return
+    table = sql.Identifier(config["postgress"]["schema"], EQUITY_INTRADAY_TABLE)
+    query = sql.SQL(sql_queries.UPSERT_EQUITY_INTRADAY_TRADE).format(table=table)
+    trade_date = datetime.now(IST).date()
+    client_code = _client_code()
+    rows = [(trade_date, client_code, *(t[k] for k in EQUITY_INTRADAY_FIELDS)) for t in trades]
+
+    with get_connection(config) as conn, conn.cursor() as cur:
+        cur.executemany(query, rows)
+    _logger.info("Stored %d equity intraday trades in %s.%s",
+                 len(rows), config["postgress"]["schema"], EQUITY_INTRADAY_TABLE)
 
 
 def _holidays_table():

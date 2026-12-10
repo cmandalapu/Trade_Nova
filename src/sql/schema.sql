@@ -44,3 +44,37 @@ CREATE TABLE IF NOT EXISTS trading.market_holidays (
 
 -- Grant the application user access (replace <app_user> with the script's DB user):
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON trading.market_holidays TO <app_user>;
+
+
+-- ---------------------------------------------------------------------------
+-- equity_intraday: one row per trade taken by eq_intraday_trading.py, with P&L.
+-- Used by services.store_equity_intraday_trades.
+-- gross_pnl is before brokerage and taxes.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS trading.equity_intraday (
+    trade_id          BIGSERIAL     PRIMARY KEY,
+    trade_date        DATE          NOT NULL,
+    client_code       VARCHAR(20)   NOT NULL,
+    symbol            VARCHAR(50)   NOT NULL,          -- e.g. RELIANCE-EQ
+    token             VARCHAR(20)   NOT NULL,          -- Angel One symbol token
+    side              VARCHAR(4)    NOT NULL,          -- entry side: BUY = long, SELL = short
+    quantity          INTEGER       NOT NULL,          -- filled quantity
+    turnover_cr       NUMERIC(14,2),                   -- from the daily stock list; used to rank picks
+    body_ratio        NUMERIC(6,4),                    -- signal candle |close-open| / (high-low)
+    entry_order_id    VARCHAR(30)   NOT NULL,
+    entry_price       NUMERIC(12,2) NOT NULL,          -- average fill price
+    entry_time        TIMESTAMPTZ,
+    target_price      NUMERIC(12,2),
+    stoploss_trigger  NUMERIC(12,2),
+    target_order_id   VARCHAR(30),
+    sl_order_id       VARCHAR(30),
+    exit_price        NUMERIC(12,2),                   -- weighted average of all exit fills
+    exit_time         TIMESTAMPTZ,                     -- when the script saw the trade close
+    exit_reason       VARCHAR(100),                    -- TARGET, STOPLOSS, TIME_SQUARE_OFF, ...
+    gross_pnl         NUMERIC(14,2),
+    created_at        TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_equity_intraday_entry UNIQUE (trade_date, entry_order_id)
+);
+
+-- GRANT SELECT, INSERT, UPDATE ON trading.equity_intraday TO <app_user>;
+-- GRANT USAGE ON SEQUENCE trading.equity_intraday_trade_id_seq TO <app_user>;

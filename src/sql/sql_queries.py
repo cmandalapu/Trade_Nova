@@ -90,3 +90,34 @@ SELECT_LAST_HOLIDAY_REFRESH = """
 SELECT_HOLIDAY_DATES = """
     SELECT holiday_date FROM {table} WHERE segment = %s
 """
+
+
+# ---------------------------------------------------------------------------
+# <schema>.equity_intraday - trades and P&L from eq_intraday_trading.py
+# ---------------------------------------------------------------------------
+
+# Save one trade; writing the same trade again (same day + entry order) updates it.
+# Params: trade_date, client_code, symbol, token, side, quantity, turnover_cr,
+#         body_ratio, entry_order_id, entry_price, entry_time, target_price,
+#         stoploss_trigger, target_order_id, sl_order_id, exit_price, exit_time,
+#         exit_reason, gross_pnl
+UPSERT_EQUITY_INTRADAY_TRADE = """
+    INSERT INTO {table}
+        (trade_date, client_code, symbol, token, side, quantity, turnover_cr,
+         body_ratio, entry_order_id, entry_price, entry_time, target_price,
+         stoploss_trigger, target_order_id, sl_order_id, exit_price, exit_time,
+         exit_reason, gross_pnl)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (trade_date, entry_order_id) DO UPDATE SET
+        quantity         = EXCLUDED.quantity,
+        entry_price      = EXCLUDED.entry_price,
+        entry_time       = EXCLUDED.entry_time,
+        target_price     = EXCLUDED.target_price,
+        stoploss_trigger = EXCLUDED.stoploss_trigger,
+        target_order_id  = EXCLUDED.target_order_id,
+        sl_order_id      = EXCLUDED.sl_order_id,
+        exit_price       = EXCLUDED.exit_price,
+        exit_time        = EXCLUDED.exit_time,
+        exit_reason      = EXCLUDED.exit_reason,
+        gross_pnl        = EXCLUDED.gross_pnl
+"""

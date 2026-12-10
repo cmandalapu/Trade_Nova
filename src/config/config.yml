@@ -24,7 +24,12 @@ api_urls:
   login_url : "/rest/auth/angelbroking/user/v1/loginByPassword" # endpoint to get login
   logout_url : "/rest/secure/angelbroking/user/v1/logout" #endpoint to get logout
   master_json : "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json" # used to get all the stocks list
-  
+  place_order_url : "/rest/secure/angelbroking/order/v1/placeOrder"
+  cancel_order_url : "/rest/secure/angelbroking/order/v1/cancelOrder"
+  order_book_url : "/rest/secure/angelbroking/order/v1/getOrderBook"
+  market_quote_url : "/rest/secure/angelbroking/market/v1/quote/"
+  candle_data_url : "/rest/secure/angelbroking/historical/v1/getCandleData"
+
 atr_strategy_params:
   atr_pct_check_days: 10     # number of past trading days of bhavcopy to check
   stock_min_price: 2000      # (a) minimum latest close price
@@ -33,6 +38,24 @@ atr_strategy_params:
   max_move_pct: 5            # (b) last day's move must be below this %, up or down
   min_hit_rate: 0.6          # (c) share of the window's days that must have moved >= min_move_pct
   streak_days: 3             # (e) reject if every one of the last N days moved >= min_move_pct
+
+eq_intraday_strategy_params:  # used by eq_intraday_trading.py (times are IST)
+  gap_check_time: "09:16"      # when to compare today's open with yesterday's close
+  max_gap_pct: 2               # drop stocks that opened >= this % above or below yesterday's close
+  signal_candle_start: "09:15" # start of the 5-minute candle used for the entry signal
+  candle_interval: "FIVE_MINUTE"
+  entry_time: "09:20:05"       # a few seconds after the candle closes, so the API has it
+  latest_entry_time: "09:25"   # if the script reaches entry later than this, it places no trades
+  min_body_ratio: 0.6          # "good" candle: |close - open| >= this share of (high - low)
+  quantity: 1                  # shares per trade
+  max_trades: 2                # most trades per day; qualifying stocks with highest turnover_cr first
+  target_points: 20            # exit at entry +20 (long) / -20 (short)
+  stoploss_points: 10          # stop at entry -10 (long) / +10 (short)
+  sl_limit_buffer_points: 2    # SL-limit order: limit price this far beyond the trigger
+  sl_grace_seconds: 3          # LTP past the stop this long and SL order still not filled -> market exit
+  square_off_time: "10:00"     # square off anything still open
+  poll_interval_seconds: 2     # how often to check order book and LTP
+  fill_timeout_seconds: 30     # how long to wait for a market order to fill
 
 output:
   s3_bucket: "trade-nova-dev"
