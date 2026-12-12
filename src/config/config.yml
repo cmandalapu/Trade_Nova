@@ -30,6 +30,11 @@ api_urls:
   market_quote_url : "/rest/secure/angelbroking/market/v1/quote/"
   candle_data_url : "/rest/secure/angelbroking/historical/v1/getCandleData"
 
+api_rate_limits:  # minimum seconds between the starts of two calls to the same endpoint (key = api_urls key)
+  order_book_url: 1.1     # Angel One allows 1 order-book call a second
+  candle_data_url: 0.4    # 3 candle calls a second
+  market_quote_url: 0.15  # 10 quote/LTP calls a second
+
 atr_strategy_params:
   atr_pct_check_days: 10     # number of past trading days of bhavcopy to check
   stock_min_price: 2000      # (a) minimum latest close price
@@ -38,6 +43,8 @@ atr_strategy_params:
   max_move_pct: 5            # (b) last day's move must be below this %, up or down
   min_hit_rate: 0.6          # (c) share of the window's days that must have moved >= min_move_pct
   streak_days: 3             # (e) reject if every one of the last N days moved >= min_move_pct
+  exclude_nse_surveillance: true  # drop stocks on NSE's ASM / GSM / ESM lists
+  cautionary_block_days: 30  # drop a stock for this many days after Angel One refused it as cautionary (AB4036)
 
 eq_intraday_strategy_params:  # used by eq_intraday_trading.py (times are IST)
   gap_check_time: "09:16"      # when to compare today's open with yesterday's close
@@ -61,6 +68,7 @@ output:
   s3_bucket: "trade-nova-dev"
   intraday_stocks_prefix: "equity-intra-day-stocks"          # s3://<bucket>/<prefix>/<YYYY-MM-DD>/<file>
   intraday_stocks_file_name: "equity_intra_day_stocks_list.csv" # same name daily, so a re-run replaces it
+  cautionary_blocklist_key: "equity-intra-day-stocks/cautionary_blocklist.csv"  # stocks Angel One refused (AB4036)
 
 api_methods:
   POST : "POST"

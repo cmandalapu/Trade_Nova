@@ -38,11 +38,22 @@ ORDER_FINAL_STATUSES = {"complete", "rejected", "cancelled"}
 QUOTE_BATCH_SIZE = 50        # Angel One allows up to 50 tokens per quote request
 READ_RETRIES = 3             # read-only calls are retried; order placement never is
 READ_RETRY_WAIT_SECONDS = 1
+RATE_LIMIT_WAIT_SECONDS = 1.5  # back-off per attempt after an "exceeding access rate" reply
 DEFAULT_TICK_SIZE = 0.05
+
+ERROR_CAUTIONARY_LISTING = "AB4036"  # token is on the exchange's cautionary list; orders refused
 
 
 class AngelOneError(RuntimeError):
     """Angel One rejected a request or returned something unreadable."""
+
+    def __init__(self, message, errorcode=None):
+        super().__init__(message)
+        self.errorcode = errorcode
+
+
+class AngelOneRateLimitError(AngelOneError):
+    """Angel One refused the call because its per-endpoint rate limit was exceeded."""
 
 
 def opposite_side(side):
@@ -93,10 +104,27 @@ class AngelOneClient:
             "X-MACAddress": get_mac_address(),
             "X-PrivateKey": get_secret(self.config["angelone"]["api_key"], self.config),
         }
+        # Minimum gap between call starts per endpoint path, so Angel One's rate limits are never hit
+        self._min_gap = {
+            self.urls[name]: float(gap)
+            for name, gap in (self.config.get("api_rate_limits") or {}).items()
+            if name in self.urls
+        }
+        self._last_call = {}
 
     # ------------------------------------------------------------------ http
 
+    def _throttle(self, path):
+        gap = self._min_gap.get(path)
+        if not gap:
+            return
+        wait = self._last_call.get(path, 0) + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._last_call[path] = time.monotonic()
+
     def _request(self, method, path, body=None):
+        self._throttle(path)
         conn = http.client.HTTPSConnection(self.host, timeout=15)
         try:
             conn.request(
@@ -112,17 +140,20 @@ class AngelOneClient:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
-            # e.g. the plain-text "exceeding access rate" reply
-            raise AngelOneError(f"{path}: HTTP {res.status}, non-JSON response: {raw[:200]}")
+            message = f"{path}: HTTP {res.status}, non-JSON response: {raw[:200]}"
+            if "exceeding access rate" in raw.lower():
+                raise AngelOneRateLimitError(message)
+            raise AngelOneError(message)
         if not payload.get("status"):
             raise AngelOneError(
                 f"{path}: {payload.get('message')} "
-                f"(errorcode={payload.get('errorcode')}, HTTP {res.status})"
+                f"(errorcode={payload.get('errorcode')}, HTTP {res.status})",
+                errorcode=payload.get("errorcode"),
             )
         return payload.get("data")
 
     def _read(self, method, path, body=None):
-        """A safe-to-repeat request: retried on failure."""
+        """A safe-to-repeat request: retried on failure, backing off longer after a rate-limit reply."""
         for attempt in range(1, READ_RETRIES + 1):
             try:
                 return self._request(method, path, body)
@@ -130,7 +161,8 @@ class AngelOneClient:
                 if attempt == READ_RETRIES:
                     raise
                 logger.warning("%s failed (attempt %d of %d): %s", path, attempt, READ_RETRIES, e)
-                time.sleep(READ_RETRY_WAIT_SECONDS * attempt)
+                base = RATE_LIMIT_WAIT_SECONDS if isinstance(e, AngelOneRateLimitError) else READ_RETRY_WAIT_SECONDS
+                time.sleep(base * attempt)
 
     # ---------------------------------------------------------------- orders
 
