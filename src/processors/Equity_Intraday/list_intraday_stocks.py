@@ -7,8 +7,9 @@ from zoneinfo import ZoneInfo
 import boto3
 import pandas as pd
 import requests
-from nsepython import NSEEndpointError, get_bhavcopy
+from nsepython import NSEEndpointError, get_bhavcopy, nsefetch
 
+from utils.common_utils.cautionary_blocklist import blocked_names
 from utils.common_utils.config_loader import load_config
 from utils.common_utils.services import cash_market_holiday_list
 from utils.logger_utils.logger_utils import setup_logging
@@ -23,6 +24,11 @@ IST = ZoneInfo("Asia/Kolkata")
 BHAVCOPY_ATTEMPTS = 3          # tries per day before giving up on a non-404 error
 BHAVCOPY_RETRY_WAIT_SECONDS = 5  # wait 5s, then 10s, between tries
 MAX_EXTRA_LOOKBACK_DAYS = 15   # calendar days allowed beyond N for weekends and holidays
+NSE_SURVEILLANCE_URLS = {      # NSE surveillance lists: brokers often refuse intraday orders in these
+    "ASM": "https://www.nseindia.com/api/reportASM",
+    "GSM": "https://www.nseindia.com/api/reportGSM",
+    "ESM": "https://www.nseindia.com/api/reportESM",
+}
 
 
 def download_master_json():
@@ -216,6 +222,52 @@ def filter_movement_and_liquidity(lst_stocks_with_price_range):
     return final_df.round({"pct_move": 2, "hit_rate": 2, "turnover_cr": 2})
 
 
+def _symbols_in(data):
+    """Every "symbol" value anywhere in an NSE JSON reply (the report layouts differ)."""
+    if isinstance(data, dict):
+        found = {str(data["symbol"]).strip().upper()} if data.get("symbol") else set()
+        for value in data.values():
+            found |= _symbols_in(value)
+        return found
+    if isinstance(data, list):
+        return set().union(*(_symbols_in(item) for item in data)) if data else set()
+    return set()
+
+
+def nse_surveillance_symbols():
+    """
+    Symbols on NSE's ASM / GSM / ESM lists. Best effort: a list that cannot be
+    downloaded is logged and skipped, so the stock list is still produced.
+    """
+    symbols = set()
+    for label, url in NSE_SURVEILLANCE_URLS.items():
+        try:
+            found = _symbols_in(nsefetch(url))
+        except Exception as e:
+            logger.warning("Could not download NSE %s list, not applied: %s", label, e)
+            continue
+        logger.info("NSE %s list: %d symbols", label, len(found))
+        symbols |= found
+    return symbols
+
+
+def drop_restricted_stocks(df, today):
+    """Drop stocks on NSE surveillance lists or recently refused by Angel One (AB4036)."""
+    restricted = {}
+    if params.get("exclude_nse_surveillance", True):
+        restricted.update(dict.fromkeys(nse_surveillance_symbols(), "NSE surveillance list"))
+    block_days = params.get("cautionary_block_days", 30)
+    restricted.update(dict.fromkeys(blocked_names(config, today, block_days),
+                                    f"refused by Angel One (AB4036) in last {block_days} days"))
+
+    dropped = df[df["name"].isin(restricted)]
+    for name in dropped["name"]:
+        logger.info("%s: %s, dropped", name, restricted[name])
+    result = df[~df["name"].isin(restricted)]
+    logger.info("%d stocks left after dropping restricted stocks", len(result))
+    return result
+
+
 def save_to_s3(df):
     """
     Upload the result as CSV to s3://<bucket>/<prefix>/<YYYY-MM-DD>/<file_name>.
@@ -246,6 +298,7 @@ def main():
     nse_stocks_close_price = load_nse_bhavcopy(today, holidays)
     lst_stocks_with_price_range = filter_stocks_based_on_price(nse_equity_stocks, nse_stocks_close_price)
     final_df = filter_movement_and_liquidity(lst_stocks_with_price_range)
+    final_df = drop_restricted_stocks(final_df, today)
     save_to_s3(final_df)
 
 

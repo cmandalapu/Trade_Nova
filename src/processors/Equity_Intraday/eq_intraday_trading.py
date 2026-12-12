@@ -31,12 +31,13 @@ import boto3
 import pandas as pd
 from botocore.exceptions import ClientError
 
+from utils.common_utils.cautionary_blocklist import add_to_blocklist
 from utils.common_utils.config_loader import load_config
 from utils.common_utils.services import store_equity_intraday_trades
 from utils.logger_utils.logger_utils import setup_logging
 from utils.order_utils.order_utils import (
-    BUY, DEFAULT_TICK_SIZE, ORDER_FINAL_STATUSES, ORDER_LIMIT, ORDER_MARKET,
-    ORDER_STOPLOSS_LIMIT, SELL, VARIETY_NORMAL, VARIETY_STOPLOSS,
+    BUY, DEFAULT_TICK_SIZE, ERROR_CAUTIONARY_LISTING, ORDER_FINAL_STATUSES, ORDER_LIMIT,
+    ORDER_MARKET, ORDER_STOPLOSS_LIMIT, SELL, VARIETY_NORMAL, VARIETY_STOPLOSS,
     AngelOneClient, AngelOneError, load_nse_tick_sizes, opposite_side, round_to_tick,
 )
 
@@ -48,7 +49,6 @@ params = config["eq_intraday_strategy_params"]
 IST = ZoneInfo("Asia/Kolkata")
 CANDLE_MINUTES = {"ONE_MINUTE": 1, "THREE_MINUTE": 3, "FIVE_MINUTE": 5,
                   "TEN_MINUTE": 10, "FIFTEEN_MINUTE": 15}
-CANDLE_API_GAP_SECONDS = 0.35   # candle API allows ~3 requests a second
 CANDLE_FETCH_ATTEMPTS = 5       # the just-closed candle can take a few seconds to appear
 CANCEL_SETTLE_SECONDS = 10      # wait for cancelled orders to reach a final status
 
@@ -126,12 +126,22 @@ def status_of(order):
 
 
 def wait_for_final(client, order_ids, timeout):
-    """Poll the order book until every order is complete/rejected/cancelled or timeout passes."""
+    """
+    Poll the order book until every order is complete/rejected/cancelled or timeout passes.
+    A failed order-book read is logged and polled again, never raised: the caller
+    gets the last book that was read ({} if none was), and must check that its
+    orders are in it before trusting what it says.
+    """
     deadline = time.monotonic() + timeout
+    book = {}
     while True:
-        book = client.order_book()
-        if all(status_of(book.get(o)) in ORDER_FINAL_STATUSES for o in order_ids):
-            return book
+        try:
+            book = client.order_book()
+        except (AngelOneError, OSError) as e:
+            logger.warning("Order book read failed while waiting for %s: %s", order_ids, e)
+        else:
+            if all(status_of(book.get(o)) in ORDER_FINAL_STATUSES for o in order_ids):
+                return book
         if time.monotonic() >= deadline:
             return book
         time.sleep(params["poll_interval_seconds"])
@@ -175,9 +185,11 @@ def drop_gap_stocks(client, stocks):
             logger.warning("%s: no quote, dropped", row.name)
             continue
         day_open, prev_close = float(q.get("open") or 0), float(q.get("close") or 0)
-        if day_open <= 0 or prev_close <= 0:
-            logger.warning("%s: no open/previous close yet (open=%s, prev close=%s), dropped",
-                           row.name, day_open, prev_close)
+        if prev_close <= 0:
+            logger.warning("%s: no previous close in quote (prev close=%s), dropped", row.name, prev_close)
+            continue
+        if day_open <= 0:
+            logger.info("%s: not traded yet at gap check (no open price), dropped", row.name)
             continue
         gap_pct = (day_open - prev_close) / prev_close * 100
         if abs(gap_pct) >= max_gap:
@@ -195,8 +207,7 @@ def drop_gap_stocks(client, stocks):
 def fetch_signal_candle(client, token, start, end):
     """The candle starting at `start` as (open, high, low, close), or None."""
     for attempt in range(1, CANDLE_FETCH_ATTEMPTS + 1):
-        rows = client.candles(token, params["candle_interval"], start, end)
-        time.sleep(CANDLE_API_GAP_SECONDS)
+        rows = client.candles(token, params["candle_interval"], start, end)  # rate-limited by the client
         for ts, o, h, l, c, *_ in rows:
             if datetime.fromisoformat(ts).astimezone(IST) == start:
                 return float(o), float(h), float(l), float(c)
@@ -251,14 +262,28 @@ def find_signals(client, stocks, ticks):
 # --------------------------------------------------------- 3b. market entry
 
 def enter_trade(client, t):
-    """Place the market entry order and wait for its fill. Returns True if anything filled."""
+    """
+    Place the market entry order and wait for its fill. Returns True if anything filled.
+    Raises AngelOneError if the entry was placed but its fill could not be read
+    from the order book: the caller must then treat the position as possibly open.
+    """
     try:
         t.entry_order_id = client.place_order(t.tradingsymbol, t.token, t.side, t.qty, ORDER_MARKET)
     except AngelOneError as e:
-        logger.error("%s: entry order failed: %s", t.name, e)
+        if e.errorcode == ERROR_CAUTIONARY_LISTING:
+            logger.warning("%s: refused, exchange cautionary listing (%s); skipped and blocklisted",
+                           t.name, e.errorcode)
+            try:
+                add_to_blocklist(config, t.name, now_ist().date())
+            except Exception:
+                logger.exception("%s: could not update cautionary blocklist", t.name)
+        else:
+            logger.error("%s: entry order failed: %s", t.name, e)
         return False
 
     book = wait_for_final(client, [t.entry_order_id], params["fill_timeout_seconds"])
+    if t.entry_order_id not in book:
+        raise AngelOneError(f"{t.name}: cannot read entry order {t.entry_order_id} from order book")
     if status_of(book.get(t.entry_order_id)) not in ORDER_FINAL_STATUSES:
         logger.warning("%s: entry order %s not filled in %ss, cancelling",
                        t.name, t.entry_order_id, params["fill_timeout_seconds"])
@@ -267,6 +292,8 @@ def enter_trade(client, t):
         except AngelOneError as e:
             logger.warning("%s: cancel of entry order %s failed: %s", t.name, t.entry_order_id, e)
         book = wait_for_final(client, [t.entry_order_id], CANCEL_SETTLE_SECONDS)
+        if t.entry_order_id not in book:
+            raise AngelOneError(f"{t.name}: cannot read entry order {t.entry_order_id} after cancel")
 
     order = book.get(t.entry_order_id, {})
     qty = filled_qty(order)
@@ -311,13 +338,15 @@ def place_exit_orders(client, t):
 
 # ------------------------------------------------------------ exit handling
 
-def close_trade(client, t, reason):
+def close_trade(client, t, reason, book=None):
     """
     Cancel this trade's pending exit orders, then close whatever is still open
     at market. Works out the open quantity from actual fills, so a target or
     stop that fills while being cancelled is never doubled up.
+    `book` is an order book just read by the caller; without one it is fetched.
     """
-    book = client.order_book()
+    if book is None:
+        book = client.order_book()
     pending = [oid for oid in t.exit_orders if status_of(book.get(oid)) not in ORDER_FINAL_STATUSES]
     for oid in pending:
         try:
@@ -333,7 +362,13 @@ def close_trade(client, t, reason):
             t.closed, t.exit_reason, t.exit_time = True, f"{reason} (MANUAL CHECK NEEDED)", now_ist()
             return
 
-    open_qty = t.qty - exited_qty(t, book)
+    held = held_qty(t, book)
+    if held is None:
+        logger.critical("%s: entry order %s not found in order book; CHECK POSITION MANUALLY",
+                        t.name, t.entry_order_id)
+        t.closed, t.exit_reason, t.exit_time = True, f"{reason} (MANUAL CHECK NEEDED)", now_ist()
+        return
+    open_qty = held - exited_qty(t, book)
     if open_qty != 0:
         side = t.exit_side if open_qty > 0 else t.side
         if open_qty < 0:
@@ -354,6 +389,17 @@ def close_trade(client, t, reason):
     logger.info("%s: closed (%s)", t.name, reason)
 
 
+def held_qty(t, book):
+    """
+    Quantity actually bought/sold by the entry order, read from the order book so a
+    trade whose entry fill was never confirmed (emergency exit) is not over-closed.
+    None if the entry order is unknown: then nothing may be sent blind.
+    """
+    if t.entry_order_id and t.entry_order_id in book:
+        return filled_qty(book[t.entry_order_id])
+    return None
+
+
 def exited_qty(t, book):
     """Net quantity closed so far by this trade's exit orders."""
     qty = 0
@@ -368,9 +414,9 @@ def check_trade(client, t, book, ltp):
     target_order, sl_order = book.get(t.target_order_id), book.get(t.sl_order_id)
 
     if status_of(target_order) == "complete":
-        return close_trade(client, t, "TARGET")
+        return close_trade(client, t, "TARGET", book)
     if status_of(sl_order) == "complete":
-        return close_trade(client, t, "STOPLOSS")
+        return close_trade(client, t, "STOPLOSS", book)
     if ltp is None:
         return
 
@@ -380,18 +426,18 @@ def check_trade(client, t, book, ltp):
     # 6. LTP past the stop but the SL order has not filled: give it a few seconds, then go market
     if t.stop_hit(ltp):
         if not sl_live:
-            return close_trade(client, t, f"STOPLOSS_MARKET (no live SL order, LTP {ltp:.2f})")
+            return close_trade(client, t, f"STOPLOSS_MARKET (no live SL order, LTP {ltp:.2f})", book)
         if t.sl_breached_since is None:
             t.sl_breached_since = time.monotonic()
             logger.warning("%s: LTP %.2f past stop %.2f, SL order %s status=%s",
                            t.name, ltp, t.sl_trigger, t.sl_order_id, status_of(sl_order))
         elif time.monotonic() - t.sl_breached_since >= params["sl_grace_seconds"]:
-            return close_trade(client, t, f"STOPLOSS_MARKET (SL not filled, LTP {ltp:.2f})")
+            return close_trade(client, t, f"STOPLOSS_MARKET (SL not filled, LTP {ltp:.2f})", book)
         return
     t.sl_breached_since = None
 
     if t.target_hit(ltp) and not target_live:
-        close_trade(client, t, f"TARGET_MARKET (no live target order, LTP {ltp:.2f})")
+        close_trade(client, t, f"TARGET_MARKET (no live target order, LTP {ltp:.2f})", book)
 
 
 def monitor(client, trades):
@@ -425,17 +471,25 @@ def record_results(client, trades):
     book = client.order_book()
     rows, total = [], 0.0
     for t in trades:
+        entry = book.get(t.entry_order_id, {})
+        if t.entry_price is None and filled_qty(entry) > 0:
+            # Entry fill never confirmed during the run (emergency exit): take it from the book
+            t.qty, t.entry_price = filled_qty(entry), avg_price(entry)
         fills = [(filled_qty(book.get(oid, {})), avg_price(book.get(oid, {})))
                  for oid, (_, side) in t.exit_orders.items() if side == t.exit_side]
         qty = sum(q for q, _ in fills)
         exit_price = sum(q * p for q, p in fills) / qty if qty else None
         direction = 1 if t.side == BUY else -1
-        pnl = direction * (exit_price - t.entry_price) * min(qty, t.qty) if exit_price else None
+        pnl = (direction * (exit_price - t.entry_price) * min(qty, t.qty)
+               if exit_price and t.entry_price else None)
         total += pnl or 0.0
-        logger.info("SUMMARY %s %s %d: entry %.2f exit %s P&L %s [%s]",
-                    t.name, t.side, t.qty, t.entry_price,
+        logger.info("SUMMARY %s %s %d: entry %s exit %s P&L %s [%s]",
+                    t.name, t.side, t.qty, f"{t.entry_price:.2f}" if t.entry_price else "-",
                     f"{exit_price:.2f}" if exit_price else "-",
                     f"{pnl:.2f}" if pnl is not None else "-", t.exit_reason or "OPEN")
+        if t.entry_price is None:
+            logger.warning("%s: no entry fill found; not saved to the database", t.name)
+            continue
         rows.append({
             "symbol": t.tradingsymbol, "token": t.token, "side": t.side, "quantity": t.qty,
             "turnover_cr": round(t.turnover_cr, 2), "body_ratio": round(t.body_ratio, 4),
@@ -488,15 +542,19 @@ def main():
     try:
         # One trade at a time: entry -> fill -> its target and stop-loss, then the next stock.
         # A stock whose entry fails or does not fill is skipped and the next one is tried.
+        # The trade is listed before its entry is placed, so if anything fails mid-entry
+        # the emergency square-off below still covers it.
         for t in signals:
             if len(trades) >= params["max_trades"]:
                 break
             if now_ist() > at_today(params["latest_entry_time"]):
                 logger.warning("Past latest entry time %s; no more entries", params["latest_entry_time"])
                 break
+            trades.append(t)
             if enter_trade(client, t):
-                trades.append(t)
                 place_exit_orders(client, t)
+            else:
+                trades.remove(t)
         if not trades:
             logger.info("No entry orders filled")
             return
